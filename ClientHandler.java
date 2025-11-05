@@ -8,205 +8,155 @@ import java.net.Socket;
 import java.util.Set;
 
 /**
- *
- * @author sergi (modificado)
+ * ClientHandler: maneja la comunicación con un cliente.
  */
 public class ClientHandler implements Runnable {
-
     private final Socket socket;
     private final Set<ClientHandler> clients;
     private BufferedReader in;
     private PrintWriter out;
-
-    private String username = "";
+    private String username;
 
     public ClientHandler(Socket clientSocket, Set<ClientHandler> clients) {
         this.socket = clientSocket;
         this.clients = clients;
+        this.username = "User-" + clientSocket.getPort();
+        try {
+            this.in = new BufferedReader(new InputStreamReader(socket.getInputStream(), "UTF-8"));
+            this.out = new PrintWriter(socket.getOutputStream(), true);
+            sendMessage("Bienvenido! Tu nombre actual es: " + this.username);
+            broadcastSystem("** " + this.username + " se ha unido al chat **");
+        } catch (IOException ex) {
+            closeEverything();
+        }
     }
 
     @Override
     public void run() {
-
+        String line;
         try {
-            in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
-            // autoFlush = true para evitar flush manual constante
-            out = new PrintWriter(socket.getOutputStream(), true);
+            while ((line = in.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty()) continue;
 
-            // Mensajes iniciales al cliente
-            Thread.sleep(200);
-            out.println("se ha establecido la conexión");
-            out.println("introduce tu nombre de usuario:");
-
-            // Leemos el nombre inicial (bloqueante hasta que el cliente lo envíe)
-            String inputMessage = in.readLine();
-            if (inputMessage == null) {
-                disconnect();
-                return;
-            }
-            username = inputMessage.trim();
-            System.err.println(username + " se ha unido al chat");
-            broadcastSystemMessage(username + " se ha unido al chat", this);
-
-            // Bucle principal: procesar mensajes del cliente
-            while ((inputMessage = in.readLine()) != null) {
-                inputMessage = inputMessage.trim();
-                if (inputMessage.isEmpty()) continue;
-
-                // Salida del chat
-                if ("/exit".equalsIgnoreCase(inputMessage)) {
-                    out.println("Adiós " + username);
+                if (line.startsWith("/name ")) {
+                    String newName = line.substring(6).trim();
+                    if (!newName.isEmpty()) {
+                        changeUserName(newName);
+                    } else {
+                        sendMessage("Uso: /name <nuevoNombre>");
+                    }
+                } else if (line.startsWith("/msg ")) {
+                    String rest = line.substring(5).trim();
+                    int firstSpace = rest.indexOf(' ');
+                    if (firstSpace > 0) {
+                        String dest = rest.substring(0, firstSpace);
+                        String msg = rest.substring(firstSpace + 1);
+                        boolean ok = sendMsgToUser(dest, msg);
+                        if (!ok) {
+                            sendMessage("Usuario '" + dest + "' no encontrado.");
+                        }
+                    } else {
+                        sendMessage("Uso: /msg <usuario> <mensaje>");
+                    }
+                } else if (line.startsWith("/all ")) {
+                    String msg = line.substring(5);
+                    int sent = broadcastFrom(username, msg);
+                    sendMessage("Mensaje enviado a " + sent + " cliente(s).");
+                } else if (line.equalsIgnoreCase("/who")) {
+                    sendWhoList();
+                } else if (line.startsWith("/connect ")) {
+                    // no soportado en el servidor: lo maneja el cliente localmente
+                    sendMessage("Comando /connect handled by client.");
+                } else if (line.equalsIgnoreCase("/quit")) {
+                    sendMessage("Adios!");
                     break;
-                }
-
-                // Protocolo simple: PREFIX:...
-                // Ejemplos:
-                // CHANGE_NAME:nuevoNombre
-                // SEND:destinatario:mensaje...
-                // GLOBAL:mensaje...
-                if (inputMessage.startsWith("CHANGE_NAME:")) {
-                    String[] parts = inputMessage.split(":", 2);
-                    if (parts.length == 2) {
-                        ChangeUserName(parts[1].trim());
-                    } else {
-                        out.println("Formato inválido para CHANGE_NAME. Uso: CHANGE_NAME:<nuevoNombre>");
-                    }
-                } else if (inputMessage.startsWith("SEND:")) {
-                    String[] parts = inputMessage.split(":", 3);
-                    if (parts.length == 3) {
-                        String destinatario = parts[1].trim();
-                        String mensaje = parts[2];
-                        privateMessage(destinatario, mensaje);
-                    } else {
-                        out.println("Formato inválido para SEND. Uso: SEND:<usuario>:<mensaje>");
-                    }
-                } else if (inputMessage.startsWith("GLOBAL:")) {
-                    String[] parts = inputMessage.split(":", 2);
-                    if (parts.length == 2) {
-                        globalMessage(parts[1]);
-                    } else {
-                        out.println("Formato inválido para GLOBAL. Uso: GLOBAL:<mensaje>");
-                    }
                 } else {
-                    // Si no reconoce protocolo, tratar como mensaje global por defecto
-                    globalMessage(inputMessage);
+                    int sent = broadcastFrom(username, line);
+                    sendMessage("Mensaje enviado a " + sent + " cliente(s).");
                 }
             }
-
         } catch (IOException ex) {
-            System.getLogger(ClientHandler.class.getName()).log(System.Logger.Level.ERROR, (String) null, ex);
-        } catch (InterruptedException ex) {
-            System.getLogger(ClientHandler.class.getName()).log(System.Logger.Level.ERROR, (String) null, ex);
-            Thread.currentThread().interrupt();
+            // cliente desconectado o error
         } finally {
-            disconnect();
+            closeEverything();
         }
     }
 
-    /**
-     * Cambia el nombre de usuario del cliente y notifica al resto.
-     *
-     * @param newName nombre nuevo
-     */
-    public void ChangeUserName(String newName) {
-        if (newName == null || newName.trim().isEmpty()) {
-            out.println("Nombre inválido.");
-            return;
-        }
+    // Cambia el username y notifica al resto
+    public void changeUserName(String newName) {
+        // si quieres evitar duplicados, puedes comprobar aquí
         String old = this.username;
-        this.username = newName.trim();
-        out.println("Tu nombre ha sido cambiado a: " + this.username);
-        broadcastSystemMessage(old + " cambió su nombre a " + this.username, this);
-        System.err.println(old + " cambió su nombre a " + this.username);
+        this.username = newName;
+        sendMessage("Nombre cambiado a: " + this.username);
+        broadcastSystem("** " + old + " ahora es " + this.username + " **");
     }
 
-    /**
-     * Envía un mensaje privado a un usuario en la red.
-     *
-     * @param target usuario destino
-     * @param msg    contenido
-     */
-    public void privateMessage(String target, String msg) {
-        if (target == null || target.isEmpty()) {
-            out.println("Destino inválido.");
-            return;
-        }
-        boolean found = false;
-        synchronized (clients) {
-            for (ClientHandler ch : clients) {
-                if (ch != this && ch.username != null && ch.username.equalsIgnoreCase(target)) {
-                    ch.out.println("[PRIVADO] " + this.username + ": " + msg);
-                    found = true;
-                    break; // enviar solo al primer match de nombre
+    // Envía un mensaje privado a un usuario específico (por username exacto, case-insensitive)
+    // Devuelve true si se encontró el usuario y se entregó, false si no existe
+    public boolean sendMsgToUser(String destUsername, String message) {
+        for (ClientHandler ch : clients) {
+            if (ch.getUsername().equalsIgnoreCase(destUsername)) {
+                ch.sendMessage("[privado de " + username + "]: " + message);
+                if (!ch.equals(this)) {
+                    this.sendMessage("[privado a " + ch.getUsername() + "]: " + message);
                 }
+                return true;
             }
         }
-        if (found) {
-            out.println("Mensaje privado enviado a " + target);
-        } else {
-            out.println("Usuario '" + target + "' no está en línea o no existe.");
-        }
+        return false;
     }
 
-    /**
-     * Envía un mensaje global a todos los usuarios (excepto el emisor).
-     * Notifica también cuántos usuarios lo recibieron.
-     *
-     * @param msg mensaje
-     */
-    public void globalMessage(String msg) {
-        if (msg == null || msg.trim().isEmpty()) {
-            out.println("Mensaje vacío. No se envío nada.");
-            return;
-        }
+    // Broadcast desde un usuario: retorna cuántos clientes recibieron el mensaje
+    public int broadcastFrom(String fromUser, String message) {
         int count = 0;
-        synchronized (clients) {
-            for (ClientHandler ch : clients) {
-                if (ch != this) {
-                    ch.out.println("[GLOBAL] " + this.username + ": " + msg);
-                    count++;
-                }
-            }
+        for (ClientHandler ch : clients) {
+            // enviamos a todos, incluido el emisor
+            ch.sendMessage("[" + fromUser + "]: " + message);
+            count++;
         }
-        out.println("Mensaje global enviado a " + count + " usuario(s).");
-        System.err.println(this.username + " envió mensaje global a " + count + " usuarios.");
+        return count;
     }
 
-    /**
-     * Difunde un mensaje del sistema (se usa para notificaciones como join/leave/rename).
-     *
-     * @param msg   texto de notificación
-     * @param skip  handler a excluir (por ejemplo, quien provocó la acción). Puede ser null.
-     */
-    private void broadcastSystemMessage(String msg, ClientHandler skip) {
-        synchronized (clients) {
-            for (ClientHandler ch : clients) {
-                if (ch != skip) {
-                    ch.out.println("[SYSTEM] " + msg);
-                }
-            }
+    // Broadcast de sistema (no cuenta ni repite mensajes al emisor)
+    public void broadcastSystem(String message) {
+        for (ClientHandler ch : clients) {
+            ch.sendMessage(message);
         }
     }
 
-    /**
-     * Cierra el socket y remueve el cliente del set, notificando la salida.
-     */
-    private void disconnect() {
+    // Envía la lista de usuarios conectados al cliente que la solicita
+    public void sendWhoList() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Usuarios conectados (").append(clients.size()).append("): ");
+        boolean first = true;
+        for (ClientHandler ch : clients) {
+            if (!first) sb.append(", ");
+            sb.append(ch.getUsername());
+            first = false;
+        }
+        sendMessage(sb.toString());
+    }
+
+    // Envía un mensaje a este cliente
+    public synchronized void sendMessage(String message) {
+        out.println(message);
+    }
+
+    public String getUsername() {
+        return username;
+    }
+
+    // Cierra streams, socket y remueve de la lista de clientes
+    private void closeEverything() {
         try {
-            // Remover de la lista de clientes y notificar
-            boolean removed;
-            synchronized (clients) {
-                removed = clients.remove(this);
-            }
-            if (removed) {
-                System.err.println(username + " se ha desconectado.");
-                broadcastSystemMessage(username + " se ha desconectado.", this);
-            }
-            if (out != null) out.close();
+            clients.remove(this);
+            broadcastSystem("** " + this.username + " se ha desconectado **");
             if (in != null) in.close();
+            if (out != null) out.close();
             if (socket != null && !socket.isClosed()) socket.close();
         } catch (IOException ex) {
-            System.getLogger(ClientHandler.class.getName()).log(System.Logger.Level.ERROR, (String) null, ex);
+            // ignorar
         }
     }
 }
